@@ -30,6 +30,9 @@ class IncrementalDumpTest(unittest.TestCase):
 Перем Лог;
 
 Функция ВыполнитьВыгрузкуИзмененийКонфигурации(Каталог, Путь, Версии, Формат)
+	ЗаписьПути = Новый ЗаписьТекста("changes-path.txt", КодировкаТекста.UTF8);
+	ЗаписьПути.ЗаписатьСтроку(Путь);
+	ЗаписьПути.Закрыть();
 	Если Новый Файл("response.txt").Существует() Тогда
 		КопироватьФайл("response.txt", Путь);
 	КонецЕсли;
@@ -62,6 +65,9 @@ class IncrementalDumpTest(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 0, output)
                 self.assertEqual(result.stdout.strip(), expected)
+            changes_path = root / 'changes-path.txt'
+            if changes_path.exists():
+                self.assertFalse(Path(changes_path.read_text(encoding='utf-8-sig').strip()).exists())
 
     def test_empty_response(self):
         self.check_response(b'', 'INCREMENTAL')
@@ -95,6 +101,12 @@ class IncrementalDumpTest(unittest.TestCase):
 
     def test_failed_command_with_suppressed_error_stays_full(self):
         self.check_response(b'', 'FULL', raise_errors=False, exit_code=1)
+
+    def test_partial_response_with_suppressed_error_stays_full(self):
+        for allow_empty in (True, False):
+            with self.subTest(allow_empty=allow_empty):
+                self.check_response(b'Modified:Configuration.Test\r\n', 'FULL',
+                                    raise_errors=False, allow_empty=allow_empty, exit_code=1)
 
     def test_failed_command_propagates_error(self):
         self.check_response(b'\xef\xbb\xbf', 'GET_CHANGES_FAILED', exit_code=1)
