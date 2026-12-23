@@ -12,7 +12,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'v8runner.os'
 @unittest.skipUnless(shutil.which('oscript'), 'OneScript is required')
 class IncrementalDumpTest(unittest.TestCase):
     def check_response(self, response, expected, versions=True, explicit=False,
-                       raise_errors=True, allow_empty=True):
+                       raise_errors=True, allow_empty=True, exit_code=0):
         source = SOURCE.read_text(encoding='utf-8-sig')
         start = source.index('Функция ПроверитьВозможностьОбновленияФайловВыгрузки(')
         end = source.index('КонецФункции', start) + len('КонецФункции')
@@ -28,19 +28,22 @@ class IncrementalDumpTest(unittest.TestCase):
             harness = '''#Использовать tempfiles
 #Использовать logos
 Перем Лог;
-Перем мИсключениеПриОшибкеВыполненияКоманды;
 
-Процедура ВыгрузитьИзмененияКонфигурацииВФайл(Каталог, Путь, Версии, Формат)
+Функция ВыполнитьВыгрузкуИзмененийКонфигурации(Каталог, Путь, Версии, Формат)
 	Если Новый Файл("response.txt").Существует() Тогда
 		КопироватьФайл("response.txt", Путь);
 	КонецЕсли;
-КонецПроцедуры
+	КодВозврата = Число(АргументыКоманднойСтроки[3]);
+	Если КодВозврата <> 0 И АргументыКоманднойСтроки[1] = "raise" Тогда
+		ВызватьИсключение "GET_CHANGES_FAILED";
+	КонецЕсли;
+	Возврат КодВозврата;
+КонецФункции
 
 '''
             harness += source[start:end]
             harness += '''
 Лог = Логирование.ПолучитьЛог("test.incremental");
-мИсключениеПриОшибкеВыполненияКоманды = АргументыКоманднойСтроки[1] = "raise";
 Результат = ПроверитьВозможностьОбновленияФайловВыгрузки(ТекущийКаталог(), АргументыКоманднойСтроки[0], "", АргументыКоманднойСтроки[2] = "allow");
 Сообщить(?(Результат, "INCREMENTAL", "FULL"));
 '''
@@ -50,10 +53,15 @@ class IncrementalDumpTest(unittest.TestCase):
             env.pop('OSLIB_LOADER_DUPLICATES', None)
             result = subprocess.run(
                 ['oscript', str(script), str(reference) if explicit else '',
-                 'raise' if raise_errors else 'ignore', 'allow' if allow_empty else 'deny'],
-                cwd=root, env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stdout.strip(), expected)
+                 'raise' if raise_errors else 'ignore', 'allow' if allow_empty else 'deny', str(exit_code)],
+                cwd=root, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
+            output = result.stdout + result.stderr
+            if expected == 'GET_CHANGES_FAILED':
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(expected, output)
+            else:
+                self.assertEqual(result.returncode, 0, output)
+                self.assertEqual(result.stdout.strip(), expected)
 
     def test_empty_response(self):
         self.check_response(b'', 'INCREMENTAL')
@@ -82,8 +90,14 @@ class IncrementalDumpTest(unittest.TestCase):
     def test_external_reference_without_local_versions(self):
         self.check_response(b'', 'INCREMENTAL', versions=False, explicit=True)
 
-    def test_empty_response_with_suppressed_errors_stays_full(self):
-        self.check_response(b'', 'FULL', raise_errors=False)
+    def test_successful_empty_response_with_suppressed_errors(self):
+        self.check_response(b'', 'INCREMENTAL', raise_errors=False)
+
+    def test_failed_command_with_suppressed_error_stays_full(self):
+        self.check_response(b'', 'FULL', raise_errors=False, exit_code=1)
+
+    def test_failed_command_propagates_error(self):
+        self.check_response(b'\xef\xbb\xbf', 'GET_CHANGES_FAILED', exit_code=1)
 
     def test_empty_response_for_extension_stays_full(self):
         self.check_response(b'', 'FULL', allow_empty=False)
@@ -92,7 +106,10 @@ class IncrementalDumpTest(unittest.TestCase):
         source = SOURCE.read_text(encoding='utf-8-sig')
         start = source.index('Процедура ВыгрузитьКонфигурациюВФайлы(')
         end = source.index('КонецПроцедуры', start) + len('КонецПроцедуры')
+        helper_start = source.index('Функция ПутьКВнешнемуФайлуВерсий(')
+        helper_end = source.index('КонецФункции', helper_start) + len('КонецФункции')
         harness = '''Перем РежимВыгрузкиКонфигурации;
+Перем ЭтоWindows;
 Функция СтандартныеПараметрыЗапускаКонфигуратора()
 	Возврат Новый Массив;
 КонецФункции
@@ -112,6 +129,8 @@ class IncrementalDumpTest(unittest.TestCase):
 КонецПроцедуры
 '''
         harness += source[start:end]
+        harness += '\n' + source[helper_start:helper_end]
+        harness += '\nЭтоWindows = Найти(НРег(Новый СистемнаяИнформация().ВерсияОС), "windows") > 0;\n'
         harness += '\nВыгрузитьКонфигурациюВФайлы(ТекущийКаталог(), "Hierarchical", Истина, АргументыКоманднойСтроки[0]);\n'
         with tempfile.TemporaryDirectory(prefix='v8runner-command-') as directory:
             root = Path(directory)
@@ -122,13 +141,18 @@ class IncrementalDumpTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('-update', result.stdout.splitlines())
-            self.assertEqual('-configDumpInfoForChanges' in result.stdout, expected_external)
+            external_options = [line for line in result.stdout.splitlines()
+                                if line.startswith('-configDumpInfoForChanges ')]
+            self.assertEqual(external_options, [f'-configDumpInfoForChanges {versions}'] if expected_external else [])
 
     def test_same_absolute_versions_update_in_place(self):
         self.check_command(None, False)
 
     def test_same_relative_versions_update_in_place(self):
         self.check_command('ConfigDumpInfo.xml', False)
+
+    def test_versions_with_different_case_follow_platform(self):
+        self.check_command('configdumpinfo.xml', expected_external=os.name != 'nt')
 
     def test_external_versions_retained(self):
         self.check_command('../reference/ConfigDumpInfo.xml', True)
